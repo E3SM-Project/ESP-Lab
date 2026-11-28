@@ -8,7 +8,11 @@ from typing import Union
 
 FIGURE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".svg", ".webp"}
 # Lead-time ACC/RMSE fields, matched as whole underscore-separated tokens.
-LEAD_FIELDS = ("PRECT", "PSL", "TREFHT", "TS", "SST", "SSS", "OHC700", "H2OSNO", "H2OSOI", "TWS")
+LEAD_FIELDS = (
+    "PRECT", "PSL", "TREFHT", "TS", "SST", "SSS", "OHC700", "H2OSNO", "H2OSOI", "TWS",
+    # Sea-ice concentration maps are drawn per hemisphere (1a_ice).
+    "SIC_NH", "SIC_SH",
+)
 # Lead-time RMSE buttons. 1b figures (``fig_{realm}_rmse_*``) are skill maps of
 # the detrended anomaly RMSE (nRMSE for land) and nRMSE differences; 1c figures
 # (``fig_rmse_compare_*``) show direct model-minus-observation RMSE, bias
@@ -258,7 +262,7 @@ def _infer_workflow_group(filename: str, metric: str, mode: str) -> str:
     if "regional_acc" in stem or metric_lower.startswith("regional_acc"):
         return "REGIONAL_SKILL"
     if (
-        stem.startswith(("fig_atm_acc_", "fig_ocn_acc_", "fig_lnd_acc_", "fig_lead_acc_", "fig_1a_"))
+        stem.startswith(("fig_atm_acc_", "fig_ocn_acc_", "fig_lnd_acc_", "fig_ice_acc_", "fig_lead_acc_", "fig_1a_"))
         or (stem.startswith("fig_1b_") and "acc" in stem)
         or "leadtime_acc" in stem
         or metric_lower.startswith("leadtime_acc")
@@ -496,6 +500,34 @@ def _infer_shortname_and_type(
     return shortname, btn_type
 
 
+def annotate_figure_entry(entry: dict) -> dict:
+    """Fill a manifest entry's viewer fields (group, shortname, button type).
+
+    ``entry["file"]`` is the figure path relative to the gallery directory.
+    Without ``group`` the viewer falls back to filename guesses and scatters
+    one workflow's figures across per-field sections, so every entry written
+    to a manifest should pass through here.
+    """
+    rel_file = entry["file"]
+    name = Path(rel_file).name
+    entry.setdefault("mode", _infer_mode(name))
+    entry.setdefault("metric", _infer_metric(name))
+    entry.setdefault("title", _humanize_figure_name(Path(name).stem))
+    entry.setdefault("caption", "Workflow-generated diagnostic figure.")
+    entry["group"] = _infer_workflow_group(rel_file, entry["metric"], entry["mode"])
+    shortname, btn_type = _infer_shortname_and_type(
+        rel_file, entry["group"], entry["metric"], entry["mode"]
+    )
+    entry["shortname"] = shortname
+    entry["btn_type"] = btn_type
+    button = _lead_rmse_button(Path(name).stem) if entry["group"] == "LEAD_RMSE" else None
+    if button:
+        entry["btn_rank"] = button[1]
+    else:
+        entry.pop("btn_rank", None)
+    return entry
+
+
 def discover_workflow_figures(
     diag_dir: Union[str, Path],
     *,
@@ -574,24 +606,7 @@ def discover_workflow_figures(
         root_entry = metadata_by_file.get(rel_file, metadata_by_file.get(path.name, {}))
         entry = dict(local_entry) if local_entry else dict(root_entry)
         entry.update({"file": rel_file})
-        entry.setdefault("mode", _infer_mode(path.name))
-        entry.setdefault("metric", _infer_metric(path.name))
-        entry.setdefault("title", _humanize_figure_name(path.stem))
-        entry.setdefault("caption", "Workflow-generated diagnostic figure.")
-        entry["group"] = _infer_workflow_group(
-            rel_file, entry["metric"], entry["mode"]
-        )
-        shortname, btn_type = _infer_shortname_and_type(
-            rel_file, entry["group"], entry["metric"], entry["mode"]
-        )
-        entry["shortname"] = shortname
-        entry["btn_type"] = btn_type
-        button = _lead_rmse_button(path.stem) if entry["group"] == "LEAD_RMSE" else None
-        if button:
-            entry["btn_rank"] = button[1]
-        else:
-            entry.pop("btn_rank", None)
-        figures.append(entry)
+        figures.append(annotate_figure_entry(entry))
 
     manifest = {
         key: value

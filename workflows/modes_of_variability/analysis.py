@@ -113,6 +113,9 @@ def eof_analysis_with_svd_fallback(*args, **kwargs):
         with robust_svd_retry():
             return eof_analysis_get_variance_mode(*args, **kwargs)
 MODEL_SOURCES = ("e3sm", "smyle", "nmme")
+# Recorded in NMME product signatures; products built with a pooled
+# multi-model drift climatology are rebuilt.
+NMME_ANOMALY_METHOD = "per-model lead-dependent drift removed over the climatology years"
 SUPPORTED_MODES = (
     "NAM", "NAO", "SAM", "PSA1", "PSA2", "PNA", "NPO",
     "EA", "SCA", "PDO", "NPGO", "AMO",
@@ -390,6 +393,27 @@ def select_field(dataset: xr.Dataset, field: str) -> xr.DataArray:
         if candidate in dataset:
             return dataset[candidate]
     raise KeyError(f"Cannot find {field!r}; variables: {list(dataset.data_vars)}")
+
+
+def mask_all_zero_fields(dataset: xr.Dataset, field: str, *, label: str) -> xr.Dataset:
+    """Treat a monthly map that is exactly zero everywhere as missing.
+
+    Some NMME archive members store missing forecasts as zeros (CanSIPS-IC4
+    prmsl member M015 is zero for every start). A whole map of 0 hPa or 0 degC
+    is not a forecast, and left in it corrupts the drift and the anomalies.
+    """
+    variable = select_field(dataset, field)
+    spatial = [dim for dim in variable.dims if dim not in {"Y", "L", "M", "time"}]
+    if not spatial:
+        return dataset
+    all_zero = ((variable == 0) | variable.isnull()).all(spatial) & (variable == 0).any(spatial)
+    count = int(all_zero.sum().compute())
+    if not count:
+        return dataset
+    LOG.warning("%s: %d all-zero %s maps treated as missing.", label, count, field)
+    result = dataset.copy()
+    result[variable.name] = variable.where(~all_zero)
+    return result
 
 
 def common_year_subset(obj: xr.Dataset | xr.DataArray, years: list[int]):
@@ -720,6 +744,13 @@ def spatial_mean(dataset: xr.Dataset, variable: str) -> xr.DataArray:
     )
 
 
+def _scatter_samples(values, present: np.ndarray, shape: tuple[int, int]) -> np.ndarray:
+    """Put per-sample values back on the full (year, member) grid, NaN where absent."""
+    full = np.full(present.size, np.nan)
+    full[present] = np.asarray(values, dtype=float).reshape(-1)
+    return full.reshape(shape)
+
+
 def eof_ready_dataset(dataset: xr.Dataset, variable: str) -> xr.Dataset:
     """Apply a time-invariant finite spatial mask required by EOF solvers."""
     field = dataset[variable].where(np.isfinite(dataset[variable]))
@@ -788,6 +819,38 @@ def fixed_basis_projection_field(
         projection_grid_points_filled=affected_points,
     )
     return projection
+
+
+PRESSURE_GAP_MAX_AREA_FRACTION = 0.01
+
+
+def _fill_small_pressure_gaps(
+    prepared: xr.Dataset, reference_mask: xr.DataArray, *, mode: str, lead: int
+) -> xr.Dataset:
+    """Zero-fill a negligible share of missing pressure values inside the EOF mask.
+
+    Some model grids stop short of a pole (CanSIPS-IC4 PSL has no 90N row after
+    regridding), which leaves reference-mask points missing in most samples and
+    breaks the fixed-EOF projection. When the missing values are at most
+    ``PRESSURE_GAP_MAX_AREA_FRACTION`` of the area-weighted reference domain,
+    they get zero anomaly, as SST modes already do; larger gaps still fail.
+    """
+    field = prepared["mode_field"]
+    mask = _as_bool_mask(
+        align_spatial_mask(reference_mask, field, mask_name="valid_mask"), "valid_mask"
+    )
+    missing = field.isnull() & mask
+    if not bool(missing.any().compute()):
+        return prepared
+    weight = np.cos(np.deg2rad(field["lat"])).clip(min=0.0)
+    total = float((mask * weight).sum().compute()) * field.sizes["time"]
+    share = float((missing * weight).sum().compute()) / total if total else 1.0
+    if share > PRESSURE_GAP_MAX_AREA_FRACTION:
+        return prepared  # left to eof_ready_dataset / the projection to reject
+    result = prepared.copy()
+    result["mode_field"] = fixed_basis_projection_field(field, mask, mode=mode, lead=lead)
+    result["mode_field"].attrs["projection_missing_area_fraction"] = share
+    return result
 
 
 def north_eigenvalue_diagnostics(solver, eof_number: int) -> xr.Dataset:
@@ -1619,6 +1682,14 @@ def pcmdi_mode_model(
         sample = lead_data.stack(sample=("Y", "M")).transpose("sample", "lat", "lon")
         sample = sample.reset_index("sample", drop=True).rename(sample="time")
         sample = sample.assign_coords(time=np.arange(sample.sizes["time"])).load()
+        # A (start year, member) with no data at all (e.g. an NMME model that
+        # has no forecast for that year) is left out of the projection and
+        # returned as NaN, rather than failing the EOF mask or becoming a zero PC.
+        present = sample.notnull().any(("lat", "lon")).values
+        if not present.any():
+            raise ValueError(f"{settings['mode']} lead {lead}: no forecast data.")
+        if not present.all():
+            sample = sample.isel(time=present)
         reference = references[month]
         valid_mask = reference["valid_mask"]
 
@@ -1641,6 +1712,7 @@ def pcmdi_mode_model(
                 lead=lead,
             )
         else:
+            prepared = _fill_small_pressure_gaps(prepared, valid_mask, mode=str(settings["mode"]), lead=lead)
             prepared = eof_ready_dataset(prepared, "mode_field")
             projection_field = prepared["mode_field"]
 
@@ -1663,7 +1735,7 @@ def pcmdi_mode_model(
             )
         cbf_pcs.append(
             xr.DataArray(
-                cbf_values.reshape(shape), dims=("Y", "M"), coords=coords
+                _scatter_samples(cbf_values, present, shape), dims=("Y", "M"), coords=coords
             ).expand_dims(L=[lead])
         )
 
@@ -1739,7 +1811,7 @@ def pcmdi_mode_model(
             pattern, pc, _ = enforce_mode_sign(str(settings["mode"]), pattern, pc)
             conventional_pcs.append(
                 xr.DataArray(
-                    pc.values.reshape(shape), dims=("Y", "M"), coords=coords
+                    _scatter_samples(pc.values, present, shape), dims=("Y", "M"), coords=coords
                 ).expand_dims(L=[lead])
             )
             patterns.append(pattern.expand_dims(L=[lead]))
@@ -1748,6 +1820,11 @@ def pcmdi_mode_model(
                 north_eigenvalue_diagnostics(solver, eof_number).expand_dims(L=[lead])
             )
             if args.eof_bootstrap_iterations:
+                if not present.all():
+                    raise ValueError(
+                        f"{settings['mode']} lead {lead}: model EOF bootstrap needs "
+                        "every (year, member) sample; some have no data."
+                    )
                 n_years = lead_data.sizes["Y"]
                 n_members = lead_data.sizes["M"]
                 rng = np.random.default_rng(
@@ -1916,7 +1993,12 @@ def model_field_dataset(
     years = list(range(args.start_year, args.end_year + 1))
     archive_field, field = str(settings["archive_field"]), str(settings["field"])
     if source == "nmme":
+        # Each model's lead-dependent drift is removed with that model's own
+        # climatology, so one multi-model run equals independent per-model runs
+        # and model biases never leak into another model's anomalies.
         model_fields: list[xr.DataArray] = []
+        model_anomalies: list[xr.DataArray] = []
+        model_climatologies: list[xr.DataArray] = []
         model_failures: list[str] = []
         valid_time = None
         models = [
@@ -1937,6 +2019,7 @@ def model_field_dataset(
             processed = None
             try:
                 processed = nmme_field_dataset(init_month, settings, model_args)
+                processed = mask_all_zero_fields(processed, field, label=f"NMME {model} init {init_month:02d}")
                 if settings["frequency"] == "seasonal":
                     processed_for_field = cal.mon_to_seas_dask(processed)
                 else:
@@ -1974,12 +2057,26 @@ def model_field_dataset(
                         "lon": min(72, model_regridded.sizes.get("lon", 1)),
                     }
                 )
-                if valid_time is None:
-                    valid_time = common_year_subset(
-                        processed_for_field["time"],
-                        years,
-                    ).load()
+                model_time = common_year_subset(
+                    processed_for_field["time"],
+                    years,
+                ).load()
+                # Target dates depend only on start year and lead; merge them so
+                # years or leads that only some models have keep their dates.
+                valid_time = (
+                    model_time if valid_time is None else valid_time.combine_first(model_time)
+                )
+                model_anomaly, model_climatology = stats.remove_drift(
+                    model_regridded,
+                    model_time,
+                    args.clim_start,
+                    args.clim_end,
+                )
                 model_fields.append(model_regridded)
+                model_anomalies.append(model_anomaly)
+                model_climatologies.append(
+                    model_climatology.expand_dims(model=[model])
+                )
             except Exception as error:
                 model_failures.append(f"{model}: {error}")
                 LOG.warning(
@@ -2004,19 +2101,15 @@ def model_field_dataset(
                 len(model_failures),
                 "; ".join(model_failures),
             )
-        data = xr.concat(
-            model_fields,
-            dim="M",
-            join="outer",
-            combine_attrs="drop_conflicts",
-        )
+        concat_options = {"join": "outer", "combine_attrs": "drop_conflicts"}
+        data = xr.concat(model_fields, dim="M", **concat_options)
         data.attrs.update(model_fields[0].attrs)
-        anomalies, climatology = stats.remove_drift(
-            data,
-            valid_time,
-            args.clim_start,
-            args.clim_end,
+        anomalies = xr.concat(model_anomalies, dim="M", **concat_options)
+        anomalies.attrs.update(
+            model_fields[0].attrs,
+            nmme_anomaly_method=NMME_ANOMALY_METHOD,
         )
+        climatology = xr.concat(model_climatologies, dim="model", **concat_options)
         return xr.Dataset(
             {
                 field: data,

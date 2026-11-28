@@ -115,6 +115,30 @@ def test_nmme_sst_mask_version_invalidates_only_temperature_fields():
     assert temperature["nmme_fixed_dir"] == "/data/fixed"
 
 
+def test_nmme_signature_records_resolved_archive_field():
+    pressure = json.loads(
+        configuration_signature("nmme", _settings(), _args(), include_mode=False)
+    )
+    temperature_settings = {
+        **_settings(),
+        "mode": "PDO",
+        "domain_mode": "PDO",
+        "field": "SST",
+        "frequency": "monthly",
+        "obs_product": "HadISST2",
+        "obs_var": "sst",
+    }
+    temperature = json.loads(
+        configuration_signature(
+            "nmme", temperature_settings, _args(), include_mode=False
+        )
+    )
+
+    assert pressure["nmme_field"] == "auto"
+    assert pressure["nmme_archive_field"] == "prmsl"
+    assert temperature["nmme_archive_field"] == "sst"
+
+
 def test_temperature_index_signature_tracks_projection_mask_algorithm():
     temperature_settings = {
         **_settings(),
@@ -267,7 +291,7 @@ def test_nmme_fields_are_materialized_one_model_at_a_time(monkeypatch):
     def fake_nmme_field_dataset(init_month, settings, args):
         model = args.nmme_models[0]
         calls.append(list(args.nmme_models))
-        years = np.array([2000, 2001])
+        years = np.array([2000, 2001]) if model == "model-a" else np.array([2001, 2002])
         values = np.full((2, 1, 1, 2, 2), len(calls), dtype="float32")
         valid_time = xr.DataArray(
             np.array(
@@ -315,9 +339,9 @@ def test_nmme_fields_are_materialized_one_model_at_a_time(monkeypatch):
     }
     args = _args(
         start_year=2000,
-        end_year=2001,
+        end_year=2002,
         clim_start=2000,
-        clim_end=2001,
+        clim_end=2002,
         monthly_nlead=1,
         nmme_models=["model-a", "model-b"],
     )
@@ -328,6 +352,16 @@ def test_nmme_fields_are_materialized_one_model_at_a_time(monkeypatch):
     assert calls == [["model-a"], ["model-b"]]
     assert list(result.M.values) == ["model-a:M001", "model-b:M001"]
     assert result["SST"].dtype == np.float32
+    # Each model is constant (1 and 2), so per-model drift removal leaves zero
+    # anomalies; a pooled multi-model climatology would leave -0.5 and +0.5.
+    np.testing.assert_allclose(result["SST_anom"].fillna(0.0).values, 0.0)
+    # Model B alone has 2002: its target date must survive the merge.
+    assert list(result["valid_time"].Y.values) == [2000, 2001, 2002]
+    assert result["valid_time"].sel(Y=2002).item().year == 2002
+    assert list(result["SST_drift_climatology"].model.values) == ["model-a", "model-b"]
+    np.testing.assert_allclose(
+        result["SST_drift_climatology"].isel(lat=0, lon=0).values.ravel(), [1.0, 2.0]
+    )
 
 
 def test_reference_ocean_mask_accepts_cli_resolution_tokens(monkeypatch):
@@ -624,3 +658,53 @@ def test_write_product_rejects_all_nan_mode_index(tmp_path, monkeypatch):
         assert "contains no finite values" in str(error)
     else:
         raise AssertionError("Expected an all-NaN mode index to be rejected.")
+
+
+def test_mode_pcs_of_missing_samples_stay_nan():
+    """A (year, member) with no forecast data is NaN, not a zero PC."""
+    from workflows.modes_of_variability.analysis import _scatter_samples
+
+    present = np.array([True, False, True, True, False, True])
+    result = _scatter_samples([1.0, 2.0, 3.0, 4.0], present, (3, 2))
+    np.testing.assert_array_equal(
+        result, [[1.0, np.nan], [2.0, 3.0], [np.nan, 4.0]]
+    )
+
+
+def test_pressure_gap_at_pole_is_zero_filled_but_large_gaps_are_not():
+    import xarray as xr
+    from workflows.modes_of_variability.analysis import _fill_small_pressure_gaps
+
+    lat = np.arange(20.0, 91.0, 10.0)
+    lon = np.arange(0.0, 360.0, 30.0)
+    rng = np.random.default_rng(0)
+    field = xr.DataArray(
+        rng.normal(size=(6, lat.size, lon.size)),
+        dims=("time", "lat", "lon"),
+        coords={"time": np.arange(6), "lat": lat, "lon": lon},
+    )
+    mask = xr.ones_like(field.isel(time=0), dtype=bool)
+
+    polar = field.copy()
+    polar.loc[{"lat": 90.0}] = np.nan
+    filled = _fill_small_pressure_gaps(polar.to_dataset(name="mode_field"), mask, mode="NAM", lead=3)
+    assert bool(filled["mode_field"].notnull().all())
+    assert float(filled["mode_field"].sel(lat=90.0).max()) == 0.0
+
+    wide = field.copy()
+    wide.loc[{"lat": 30.0}] = np.nan
+    untouched = _fill_small_pressure_gaps(wide.to_dataset(name="mode_field"), mask, mode="NAM", lead=3)
+    assert bool(untouched["mode_field"].sel(lat=30.0).isnull().all())
+
+
+def test_all_zero_nmme_maps_are_treated_as_missing():
+    import xarray as xr
+    from workflows.modes_of_variability.analysis import mask_all_zero_fields
+
+    values = np.full((2, 3, 2, 4, 5), 1010.0)  # Y, L, M, lat, lon
+    values[:, :, 1] = 0.0            # one member stored as zeros
+    values[0, 0, 0, 0, 0] = 0.0      # a single zero point is kept
+    data = xr.Dataset({"psl": (("Y", "L", "M", "lat", "lon"), values)})
+    result = mask_all_zero_fields(data, "PSL", label="test")["psl"]
+    assert bool(result.isel(M=1).isnull().all())
+    assert float(result.isel(Y=0, L=0, M=0, lat=0, lon=0)) == 0.0

@@ -16,16 +16,26 @@ def source(index):
     return ''.join(line for line in cell['source'] if not line.startswith('%'))
 
 
+def cell_with(marker):
+    """Source of the one code cell containing ``marker`` (robust to cell moves)."""
+    cells = json.loads(NOTEBOOK.read_text())['cells']
+    matches = [i for i, cell in enumerate(cells) if marker in ''.join(cell['source'])]
+    assert len(matches) == 1, (marker, matches)
+    return source(matches[0])
+
+
+SKILL_PLOT = "# 2. Monthly ALL-init average panels"
+TIMESERIES_PLOT = "ax_panel.fill_between(case_datatime_plot,"
+
+
 def test_seasonal_plot_coordinates_match_display_lead_ticks():
-    plotting = source(17).split(
+    plotting = cell_with(SKILL_PLOT).split(
         "# 2. Monthly ALL-init average panels", 1
     )[0]
 
     assert "seasonal_lead_offset = 2" in plotting
     assert "plot_lead = tmp.L - seasonal_lead_offset" in plotting
-    assert "plot_lead_psl = tmp_psl.L - seasonal_lead_offset" in plotting
     assert "plot_lead_smyle = tmp_smyle.L - seasonal_lead_offset" in plotting
-    assert "plot_lead_smyle_psl = tmp_smyle_psl.L - seasonal_lead_offset" in plotting
     assert "plot_lead_nmme = tmp_nmme.L - seasonal_lead_offset" in plotting
     assert (
         "plot_lead_nmme_spread = "
@@ -35,14 +45,23 @@ def test_seasonal_plot_coordinates_match_display_lead_ticks():
     assert "ax2.plot(tmp.L," not in plotting
 
 
+def test_main_skill_figure_has_one_observed_reference():
+    """PSL is a reference choice, not extra dotted lines on the main figure."""
+    plotting = cell_with(SKILL_PLOT)
+    assert "vs PSL\")" not in plotting
+    settings = cell_with('SST_INDEX_REFERENCE = "HadISST2"')
+    assert '"PSL"      - NOAA PSL published index files' in settings
+    assert 'reference=SST_INDEX_REFERENCE' in cell_with("Skill computation (all cases) against the selected observed reference")
+
+
 def test_monthly_plot_starts_at_native_lead_one():
-    plotting = source(17).split(
+    plotting = cell_with(SKILL_PLOT).split(
         "# 2. Monthly ALL-init average panels", 1
     )[1]
 
-    assert "monthly_xticks = np.arange(12) * 2 + 1" in source(17)
-    assert "monthly_xticks_minor = np.arange(2, 25, 2)" in source(17)
-    assert "monthly_xlim = [0.5, 24.5]" in source(17)
+    assert "monthly_xticks = np.arange(12) * 2 + 1" in cell_with(SKILL_PLOT)
+    assert "monthly_xticks_minor = np.arange(2, 25, 2)" in cell_with(SKILL_PLOT)
+    assert "monthly_xlim = [0.5, 24.5]" in cell_with(SKILL_PLOT)
     assert ".L - 1" not in plotting
     assert "ax.plot(tmp.L, tmp.corr" in plotting
     assert "ax2.plot(tmp.L, tmp.rmse" in plotting
@@ -50,7 +69,7 @@ def test_monthly_plot_starts_at_native_lead_one():
 
 
 def test_timeseries_axes_and_lines_use_matching_coordinates():
-    plotting = source(20)
+    plotting = cell_with(TIMESERIES_PLOT)
 
     assert "a.set_yticks(major_yticks)" in plotting
     assert "a.set_yticks(minor_yticks, minor=True)" in plotting
@@ -107,12 +126,47 @@ def test_smyle_cache_rejects_missing_consumed_metrics(tmp_path, missing):
                                input_inventory_identity='test', detrend=1, init_months='5,11'))
     path = tmp_path / 'skill.nc'
     ds.to_netcdf(path)
-    node = next(node for node in ast.parse(source(14)).body
+    node = next(node for node in ast.parse(cell_with("if SMYLE_SKILL_FILE.is_file()")).body
                 if isinstance(node, ast.If) and 'SMYLE_SKILL_FILE.is_file()' in ast.unparse(node.test))
     ns = dict(xr=xr, SMYLE_SKILL_FILE=path, smyle_cfg={}, smyle_skill_cache_exists=False,
               SST_SKILL_CACHE_VERSION=5, skill_year0=1981, skill_year1=2011, climy0=1981, climy1=2010,
               cfg=SimpleNamespace(region_name='AtlMDR', init_months=[5, 11]),
               smyle_input_identity='test', WORKFLOW_SETTINGS={'skill': {'detrend': True}},
-              psl_sst_index_reference_available=False)
+              psl_sst_index_reference_available=False, SST_INDEX_REFERENCE="HadISST2")
     exec(compile(ast.Module(body=[node], type_ignores=[]), 'smyle_cache_cell', 'exec'), ns)
     assert ns['smyle_skill_cache_exists'] == (missing is None)
+
+
+def test_case_init_month_coverage(capsys):
+    """Cases keep only covered months/years; cases covering nothing are dropped."""
+    settings = next(
+        source(i) for i, cell in enumerate(json.loads(NOTEBOOK.read_text())['cells'])
+        if cell['cell_type'] == 'code' and '# Per-case initialization coverage' in ''.join(cell['source'])
+    )
+    block = settings.split('# Per-case initialization coverage', 1)[1].split('\n# =====', 1)[0]
+    init_months = [2, 5, 8, 11]
+    ns = dict(
+        years=1980, yeare=2018, init_months=init_months, E3SM_REFERENCE_CASE='full',
+        init_years={m: list(range(1980, 2019)) for m in init_months},
+        E3SM_CASES={
+            'full': {'init_years_by_month': {5: None, 11: None}},
+            'sparse': {'init_years_by_month': {2: range(1980, 2016, 5), 5: None,
+                                               8: range(1980, 2016, 5), 11: None}},
+            'short': {'init_years_by_month': {5: range(1980, 1996)}},
+            'too-short': {'init_years_by_month': {5: range(1980, 1982)}},
+            'all': {},
+        },
+    )
+    exec('#' + block, ns)
+
+    cases = ns['E3SM_CASES']
+    assert list(cases) == ['full', 'sparse', 'short', 'all']
+    assert list(cases['full']['init_years']) == [5, 11]
+    assert cases['sparse']['init_years'][2] == list(range(1980, 2016, 5))
+    assert cases['short']['init_years'] == {5: list(range(1980, 1996))}
+    assert list(cases['all']['init_years']) == init_months
+    assert 'Skipping too-short, month 05' in capsys.readouterr().out
+
+    ns['E3SM_CASES'] = {'full': {'init_years_by_month': {5: None}}}
+    with pytest.raises(ValueError, match=r'No E3SM case covers init_months \[2, 8, 11\]'):
+        exec('#' + block, ns)
