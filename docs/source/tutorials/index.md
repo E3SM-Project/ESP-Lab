@@ -22,16 +22,29 @@ Fields without a CESM-SMYLE benchmark (ocean `SSS` and `OHC700`, and all land fi
 | `1c_atm_leadtime_rmse_compare.ipynb` | Model Comparison | Direct (bias-inclusive) RMSE and significance-tested model differences (atmosphere) |
 | `1c_ocn_leadtime_rmse_compare.ipynb` | Model Comparison | Direct (bias-inclusive) RMSE and significance-tested model differences (ocean: SST, SSS, OHC700) |
 | `1c_lnd_leadtime_rmse_compare.ipynb` | Model Comparison | Direct-RMSE comparison between E3SM land cases, global and CONUS (absolute-value reference required; skipped for TWS) |
-| `2a_regional_acc_skill_ts.ipynb` | Regional Skill | Global and regional ACC and nRMSE versus lead (seasonal from 1a, plus monthly all-start curves) for all atmosphere, ocean, and land fields |
+| `1d_atm_leadtime_prob_skill.ipynb` | Probabilistic Skill | Ensemble probabilistic skill (tercile RPSS, CRPSS, ROCSS, spread/RMSE), rank histograms, reliability diagrams, regional curves and paired source differences (atmosphere; E3SM and CESM-SMYLE) |
+| `1d_ocn_leadtime_prob_skill.ipynb` | Probabilistic Skill | The same for SST, SSS and OHC700 (CESM-SMYLE for SST) |
+| `1d_lnd_leadtime_prob_skill.ipynb` | Probabilistic Skill | The same for H2OSNO, H2OSOI and TWS, with a CONUS RPSS zoom |
+| `1d_ice_leadtime_prob_skill.ipynb` | Probabilistic Skill | The same for sea-ice concentration on Arctic and Antarctic polar caps |
+| `2a_atm_regional_leadtime_skill.ipynb` | Regional Skill | Regional ACC and nRMSE versus lead (seasonal rows from 1a_atm, monthly ALL-init row) for TREFHT, TS, PRECT and PSL; E3SM and CESM-SMYLE |
+| `2a_lnd_regional_leadtime_skill.ipynb` | Regional Skill | Regional ACC and nRMSE versus lead for TWS, H2OSNO and H2OSOI (from 1a_lnd) |
+| `2a_ocn_regional_leadtime_skill.ipynb` | Regional Skill | Regional ACC and nRMSE versus lead for SST, SSS and OHC700 (from 1a_ocn); CESM-SMYLE for SST |
+| `2a_ice_regional_leadtime_skill.ipynb` | Regional Skill | Arctic and Antarctic ACC and nRMSE versus lead for sea-ice concentration (from 1a_ice) |
 | `3a_sst_skill_ts.ipynb` | Ocean Skill | SST index skill time series (E3SM, CESM-SMYLE, NMME) |
 | `3b_sst_telecon.ipynb` | Teleconnections | Sea surface temperature teleconnection diagnostics |
-| `4a_mov_analysis.ipynb` | Modes of Variability | EOF projection and index calculation (PDO, AMO, NAO) |
-| `4b_mov_telecon.ipynb` | Teleconnections | Modes of variability climate teleconnection patterns |
-| `5a_eli_skill_ts.ipynb` | Tropical Pacific | Equatorial Longitude Index (ELI) skill time series |
-| `5b_eli_diagnostics.ipynb` | ELI Diagnostics | Native & regridded ELI diagnostics across starts |
-| `5c_eli_telecon.ipynb` | Teleconnections | ELI precipitation and temperature teleconnections |
-| `6a_shock_ts.ipynb` | Initialization Shock | Lead-dependent drift and initialization shock time series |
-| `6b_shock_index.ipynb` | Shock Indices | Initialization shock metrics and multi-model indices |
+| `4a_eli_skill_ts.ipynb` | Tropical Pacific | Equatorial Longitude Index (ELI) skill time series |
+| `4b_eli_diagnostics.ipynb` | ELI Diagnostics | Native & regridded ELI diagnostics across starts |
+| `4c_eli_telecon.ipynb` | Teleconnections | ELI precipitation and temperature teleconnections |
+| `5a_atm_mov_analysis.ipynb` | Modes of Variability | Extratropical atmospheric modes (NAM, NAO, SAM, PNA, NPO, EA, SCA, PSA1, PSA2; sea-level pressure) |
+| `5a_ocn_mov_analysis.ipynb` | Modes of Variability | Ocean-coupled modes (PDO, NPGO, AMO; SST) |
+| `5b_atm_mov_telecon.ipynb` | Teleconnections | Teleconnection patterns of the extratropical atmospheric modes |
+| `5b_ocn_mov_telecon.ipynb` | Teleconnections | Teleconnection patterns of the ocean-coupled modes |
+| `6a_atm_shock_ts.ipynb` | Initialization Shock | Atmosphere: lead-year drift and initialization shock of global-mean TS, TREFHT, PRECT, PSL (E3SM, CESM-SMYLE) |
+| `6a_ice_shock_ts.ipynb` | Initialization Shock | Sea ice: lead-year drift and initialization shock of Arctic and Antarctic sea-ice area (E3SM) |
+| `6a_ocn_shock_ts.ipynb` | Initialization Shock | Ocean: lead-year drift and initialization shock of global-ocean SST, SSS and OHC700 (E3SM; CESM-SMYLE for SST) |
+| `6b_atm_shock_index.ipynb` | Shock Indices | Atmosphere: monthly standardized RMSE/MAE by lead month |
+| `6b_ice_shock_index.ipynb` | Shock Indices | Sea ice: monthly standardized RMSE/MAE of Arctic and Antarctic sea-ice area by lead month |
+| `6b_ocn_shock_index.ipynb` | Shock Indices | Ocean: monthly standardized RMSE/MAE of global-ocean SST, SSS and OHC700 by lead month |
 | `7a_tc_method_analysis.ipynb` | Tropical Cyclones | TempestExtremes tracking method and parameter comparison |
 | `7b_tc_leadtime_analysis.ipynb` | Tropical Cyclones | TC lead-time density, IBTrACS comparison, and ENSO regression |
 | `8_run_viewer_webpage.ipynb` | Gallery Webpage | Interactive HTML diagnostics viewer generator |

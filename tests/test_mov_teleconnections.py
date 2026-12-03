@@ -158,3 +158,77 @@ def test_ensure_upstream_products_prepares_missing_downstream_fields(tmp_path, m
 
     assert result.status.tolist() == ["ready"]
     assert [call[0] for call in calls] == ["obs", "model"]
+
+
+def _synthetic_mov_inputs(obs_start_year):
+    """MOV index and a field for starts 1980-2018 (May), observations of the
+    field only from ``obs_start_year`` (C3S TWSA starts 2002)."""
+    import pandas as pd
+
+    rng = np.random.default_rng(0)
+    years = np.arange(1980, 2019)
+    leads = np.array([1, 2, 3])
+    valid = np.array([[np.datetime64(f"{y}-{5 + l - 1:02d}-15") for l in leads] for y in years])
+    time = xr.DataArray(valid, dims=("Y", "L"), coords={"Y": years, "L": leads})
+    signal = rng.standard_normal((years.size, 2, leads.size))
+    idx_fcst = xr.DataArray(signal, dims=("Y", "M", "L"), coords={"Y": years, "L": leads})
+    lat, lon = np.array([-2.5, 2.5]), np.array([2.5, 7.5])
+    field = signal[..., None, None] + 0.5 * rng.standard_normal((years.size, 2, leads.size, 2, 2))
+    fld_fcst = xr.DataArray(field, dims=("Y", "M", "L", "lat", "lon"),
+                            coords={"Y": years, "L": leads, "lat": lat, "lon": lon})
+    obs_time = pd.date_range("1979-01-15", "2020-12-15", freq="MS") + pd.Timedelta(days=14)
+    idx_obs = xr.DataArray(rng.standard_normal(obs_time.size), dims="time", coords={"time": obs_time})
+    fld = idx_obs.values[:, None, None] + 0.5 * rng.standard_normal((obs_time.size, 2, 2))
+    fld_obs = xr.DataArray(fld, dims=("time", "lat", "lon"),
+                           coords={"time": obs_time, "lat": lat, "lon": lon})
+    fld_obs = fld_obs.where(fld_obs.time.dt.year >= obs_start_year)
+    return idx_fcst, time, idx_obs, fld_fcst, time, fld_obs, []
+
+
+def test_short_observed_record_uses_the_per_variable_minimum(monkeypatch):
+    monkeypatch.setattr(mov_telecon, "open_mov_inputs", lambda *a, **k: _synthetic_mov_inputs(2002))
+    config = {
+        "selection": {"climatology_years": (1981, 2010), "verification_years": (1980, 2018), "leads": "all"},
+        "analysis": {"detrend": False, "minimum_years": 20, "area_weighted": False,
+                     "minimum_years_by_variable": {}},
+    }
+    flat = mov_telecon.compute_system_mov_teleconnection("E3SM-FOSIRL", 5, "TWS", config)
+    assert flat.observed_correlation.isnull().all()      # 17 GRACE-era years < 20
+    assert flat.model_correlation.notnull().all()
+
+    config["analysis"]["minimum_years_by_variable"] = {"TWS": 7}
+    tws = mov_telecon.compute_system_mov_teleconnection("E3SM-FOSIRL", 5, "TWS", config)
+    assert tws.observed_correlation.notnull().all()
+    assert int(tws.observed_sample_count.max()) == 17
+
+
+def test_teleconnection_notebooks_share_the_per_variable_minimum_years():
+    """3b, 4c and 5b use one threshold per variable, the shared module values."""
+    import ast
+    import json
+    import re
+    from pathlib import Path
+
+    from workflows.diagnostics import sst_teleconnections as st
+
+    root = Path(__file__).resolve().parents[1] / "jupyter"
+    for name in ("3b_sst_telecon", "4c_eli_telecon", "5b_atm_mov_telecon", "5b_ocn_mov_telecon"):
+        source = "".join(
+            "".join(cell["source"])
+            for cell in json.loads((root / f"{name}.ipynb").read_text())["cells"]
+            if cell["cell_type"] == "code"
+        )
+        default = re.search(r'"minimum_years":\s*([^,\n]+),', source).group(1)
+        by_variable = re.search(r'"minimum_years_by_variable":\s*(\{[^}]*\})', source).group(1)
+        assert ast.literal_eval(default) == st.DEFAULT_MINIMUM_YEARS, name
+        assert ast.literal_eval(by_variable) == st.MINIMUM_YEARS_BY_VARIABLE, name
+
+
+def test_minimum_years_defaults_follow_the_observational_record():
+    from workflows.diagnostics import sst_teleconnections as st
+
+    assert st.minimum_years_for_variable({}, "TWS") == 7
+    assert st.minimum_years_for_variable({}, "PRECT") == 20
+    config = {"analysis": {"minimum_years": 15, "minimum_years_by_variable": {"TWS": 10}}}
+    assert st.minimum_years_for_variable(config, "TWS") == 10
+    assert st.minimum_years_for_variable(config, "SST") == 15

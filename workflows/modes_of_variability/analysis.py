@@ -132,6 +132,19 @@ PRESSURE_MODES = {
     "NAM", "NAO", "SAM", "PSA1", "PSA2", "PNA", "NPO", "EA", "SCA",
 }
 TEMPERATURE_MODES = {"PDO", "NPGO", "AMO"}
+PSL_FREQUENCIES = ("seasonal", "monthly")
+
+
+def monthly_variant(settings: dict[str, object]) -> bool:
+    """True for the monthly-mean variant of a pressure mode (separate products)."""
+    return settings["field"] == "PSL" and settings["frequency"] == "monthly"
+
+
+def manifest_mode_key(mode: str, settings: dict[str, object]) -> str:
+    """Manifest key for a mode: ``NAO``, or ``NAO_monthly`` for the monthly variant."""
+    return f"{mode}_monthly" if monthly_variant(settings) else mode
+
+
 FIXED_BASIS_PROJECTION_MASK_VERSION = "reference_ocean_zero_anomaly_v1"
 WRITE_GLOBAL_TELECONNECTIONS_IN_INDEX_PRODUCTS = False
 
@@ -144,6 +157,29 @@ class StationNaoDefinition:
     north_name: str = "Reykjavik"
     north_lon: float = -21.9426
     north_lat: float = 64.1466
+
+
+@dataclass(frozen=True)
+class AmvBoxDefinition:
+    """Area-mean AMV index (DCPP / IPCC AR5; Trenberth and Shea 2006).
+
+    SST anomaly averaged over the North Atlantic box minus the 60S-60N mean,
+    which removes the globally uniform (largely forced) warming.
+    """
+    lat_south: float = 0.0
+    lat_north: float = 60.0
+    lon_west: float = -80.0
+    lon_east: float = 0.0
+    background_lat_south: float = -60.0
+    background_lat_north: float = 60.0
+
+
+# Index computed next to the projected EOF for some modes: skill method key,
+# product variable and row title in the skill figure.
+ALTERNATE_INDICES = {
+    "NAO": {"method": "station", "variable": "nao_station", "title": "Station-based"},
+    "AMO": {"method": "box", "variable": "amo_box", "title": "Box-average"},
+}
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
@@ -166,6 +202,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument("--clim-end", type=int, default=DEFAULT_CLIMATOLOGY_END_YEAR)
     parser.add_argument("--monthly-nlead", type=int, default=24)
+    parser.add_argument(
+        "--psl-frequency", choices=PSL_FREQUENCIES, default="seasonal",
+        help=(
+            "Time averaging for pressure (PSL) modes: 'seasonal' (3-month means, the "
+            "standard products) or 'monthly' (monthly means, written to separate "
+            "*_monthly index files for monthly skill). SST modes are always monthly."
+        ),
+    )
     parser.add_argument("--target-dlat", type=float, default=2.5)
     parser.add_argument("--target-dlon", type=float, default=2.5)
     parser.add_argument("--regrid-method", default="conservative")
@@ -297,6 +341,15 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help=(
             "Comma-separated chunks for raw NMME member files, e.g. "
             "'S:12,L:-1,Y:181,X:360'. Empty uses the archive/native chunks."
+        ),
+    )
+    parser.add_argument(
+        "--nmme-workers",
+        type=int,
+        default=0,
+        help=(
+            "Processes that load NMME models in parallel (each model is "
+            "independent). 0 = one per model; 1 = sequential."
         ),
     )
     parser.add_argument(
@@ -616,7 +669,15 @@ def nmme_field_dataset(
     return dataset
 
 
-def mode_settings(mode: str) -> dict[str, object]:
+def mode_settings(mode: str, psl_frequency: str = "seasonal") -> dict[str, object]:
+    """Processing settings for one mode.
+
+    Pressure modes use seasonal means by default; ``psl_frequency="monthly"``
+    selects the monthly-mean variant (its own fields, EOF references and index
+    files). SST modes are always processed from monthly means.
+    """
+    if psl_frequency not in PSL_FREQUENCIES:
+        raise ValueError(f"psl_frequency must be one of {PSL_FREQUENCIES}, got {psl_frequency!r}")
     mode = mode.upper()
     domain_mode = MODE_ORIGIN_DOMAIN.get(mode, mode)
     domain = load_regions_specs()[domain_mode]["domain"]
@@ -632,7 +693,7 @@ def mode_settings(mode: str) -> dict[str, object]:
         "lat_n": float(lat_n),
         "field": field,
         "archive_field": "PSL" if field == "PSL" else "TS",
-        "frequency": "seasonal" if field == "PSL" else "monthly",
+        "frequency": psl_frequency if field == "PSL" else "monthly",
         "obs_product": "ERA5" if field == "PSL" else "HadISST2",
         "obs_var": "psl" if field == "PSL" else "sst",
         "units": "hPa" if field == "PSL" else "degC",
@@ -1924,10 +1985,40 @@ def pcmdi_mode_model(
 
 
 
+# Station NAO in a multi-model (NMME) product: each model is scaled by its own
+# standard deviation. Recorded in the NMME NAO index signature.
+STATION_NAO_MULTIMODEL_SCALING = "per_model"
+
+
+def _member_model_labels(data: xr.DataArray) -> np.ndarray | None:
+    """Model name per member for ``MODEL:MEMBER`` labels (NMME), else None."""
+    if "M" not in data.coords:
+        return None
+    labels = data["M"].values.astype(str)
+    if len(labels) == 0 or not all(":" in label for label in labels):
+        return None
+    return np.asarray([label.split(":", 1)[0] for label in labels])
+
+
+def _station_scale(data: xr.DataArray) -> xr.DataArray:
+    """Standard deviation over start years and members, per lead.
+
+    For a multi-model product (``MODEL:MEMBER`` labels) each model gets its
+    own value, so models with different variance are not pooled.
+    """
+    models = _member_model_labels(data)
+    if models is None:
+        return data.std(("Y", "M"))
+    pieces = [data.isel(M=np.flatnonzero(models == model)).std(("Y", "M"))
+              .expand_dims(M=data["M"].values[models == model])
+              for model in dict.fromkeys(models)]
+    return xr.concat(pieces, dim="M").reindex(M=data["M"].values)
+
+
 def station_nao_model(data: xr.DataArray, definition: StationNaoDefinition) -> xr.DataArray:
     south = data.sel(lon=definition.south_lon % 360, lat=definition.south_lat, method="nearest")
     north = data.sel(lon=definition.north_lon % 360, lat=definition.north_lat, method="nearest")
-    return (south / south.std(("Y", "M")) - north / north.std(("Y", "M"))).rename("nao_station")
+    return (south / _station_scale(south) - north / _station_scale(north)).rename("nao_station")
 
 
 def station_nao_obs(data: xr.DataArray, definition: StationNaoDefinition) -> xr.DataArray:
@@ -1937,6 +2028,84 @@ def station_nao_obs(data: xr.DataArray, definition: StationNaoDefinition) -> xr.
         south.groupby("time.month") / south.groupby("time.month").std("time")
         - north.groupby("time.month") / north.groupby("time.month").std("time")
     ).rename("nao_station")
+
+
+SEASON_CENTRE_MONTHS = (1, 4, 7, 10)  # DJF, MAM, JJA, SON
+
+
+def seasonal_skill_index(
+    dataset: xr.Dataset, variable: str = "mode_index"
+) -> tuple[xr.DataArray, xr.DataArray]:
+    """Index and valid time at the lead seasons the skill figures score.
+
+    Leads are those whose centre month is Jan/Apr/Jul/Oct (DJF/MAM/JJA/SON).
+    Monthly products (SST modes: consecutive monthly leads) are first averaged
+    over the three months centred on each lead, so a season scores its 3-month
+    mean and not its centre month; a season whose last month is beyond the
+    product's leads is dropped. Seasonal products (pressure modes) already hold
+    3-month means.
+    """
+    index, time = dataset[variable], dataset["valid_time"]
+    if "target_month" not in dataset:
+        return index, time
+    leads = np.asarray(dataset["L"].values, dtype=int)
+    seasonal = np.isin(np.asarray(dataset["target_month"].values, dtype=int), SEASON_CENTRE_MONTHS)
+    if leads.size > 1 and np.all(np.diff(leads) == 1):
+        index = index.rolling(L=3, center=True, min_periods=3).mean().assign_attrs(
+            index.attrs, seasonal_mean="3-month mean centred on each lead")
+        seasonal &= (leads > leads.min()) & (leads < leads.max())  # full 3-month window
+    skill_leads = leads[seasonal]
+    return index.sel(L=skill_leads), time.sel(L=skill_leads)
+
+
+def seasonal_reference_index(dataset: xr.Dataset, variable: str = "mode_index") -> xr.DataArray:
+    """Observed index matching ``seasonal_skill_index``: a monthly reference is
+    averaged over 3 months centred on each month; a seasonal one is unchanged."""
+    index = dataset[variable]
+    if str(dataset.attrs.get("frequency", "")) != "monthly":
+        return index
+    return index.rolling(time=3, center=True, min_periods=3).mean().assign_attrs(
+        index.attrs, seasonal_mean="3-month mean centred on each month")
+
+
+def amv_box_index(
+    anomalies: xr.DataArray,
+    ocean_mask: xr.DataArray,
+    definition: AmvBoxDefinition = AmvBoxDefinition(),
+) -> xr.DataArray:
+    """North Atlantic box mean minus the near-global mean SST anomaly (K).
+
+    Means are cos(latitude)-weighted over ``ocean_mask`` cells; the same mask
+    (from the observed reference) is used for observations and every model, so
+    land values in a model's TS-based SST never enter.
+    """
+    mask = align_spatial_mask(ocean_mask, anomalies, mask_name="amv_ocean_mask")
+    data = anomalies.where(mask)
+    weights = np.cos(np.deg2rad(data.lat)).clip(min=0.0)
+    lon360 = data.lon % 360
+    west = definition.lon_west % 360
+    east = definition.lon_east % 360 or 360.0
+    box = ((data.lat >= definition.lat_south) & (data.lat <= definition.lat_north)
+           & (lon360 >= west) & (lon360 <= east))
+    background = ((data.lat >= definition.background_lat_south)
+                  & (data.lat <= definition.background_lat_north))
+
+    def area_mean(region):
+        return data.where(region).weighted(weights).mean(("lat", "lon"), skipna=True)
+
+    index = (area_mean(box) - area_mean(background)).rename("amo_box")
+    index.attrs.update(
+        long_name="AMV index: North Atlantic box mean minus 60S-60N mean SST anomaly",
+        units="K",
+        definition=(
+            f"SST anomaly averaged over {definition.lat_south:g}-{definition.lat_north:g}N, "
+            f"{abs(definition.lon_west):g}W-{abs(definition.lon_east):g}W minus the "
+            f"{abs(definition.background_lat_south):g}S-{definition.background_lat_north:g}N mean "
+            "(DCPP / IPCC AR5; Trenberth and Shea 2006); cos(lat)-weighted over the "
+            "observed-reference ocean mask"
+        ),
+    )
+    return index
 
 
 # File prefix (and source folder) for each non-E3SM model source; E3SM cases use
@@ -1975,13 +2144,180 @@ def product_paths(
     if legacy:
         index_name = "era5_nao_reference.nc" if source == "obs" else f"{source_name}{init_token}_nao.nc"
         return field_path, source_root / "indices" / index_name
+    variant = "_monthly" if monthly_variant(settings) else ""
     index_name = (
-        f"{source_name}_{mode.lower()}_reference.nc"
+        f"{source_name}_{mode.lower()}{variant}_reference.nc"
         if source == "obs"
-        else f"{source_name}{init_token}_{mode.lower()}.nc"
+        else f"{source_name}{init_token}_{mode.lower()}{variant}.nc"
     )
     return field_path, source_root / "modes" / mode.lower() / "indices" / index_name
 
+
+NMME_WORKER_THREADS = 4
+# 32 workers x 4 threads fill a 128-core node; further models wait in the pool.
+NMME_MAX_WORKERS = 32
+
+
+def nmme_worker_count(requested: int, model_count: int) -> int:
+    """Worker processes for ``model_count`` NMME models.
+
+    ``requested`` 0 (or negative) means one per model, capped at
+    ``NMME_MAX_WORKERS``; any request is limited to the number of models.
+    A result of 0 or 1 means the sequential path.
+    """
+    requested = int(requested)
+    wanted = model_count if requested <= 0 else requested
+    return max(0, min(wanted, model_count, NMME_MAX_WORKERS))
+
+
+def _nmme_field_chunks(field: xr.DataArray) -> dict[str, int]:
+    return {
+        "Y": min(5, field.sizes.get("Y", 1)),
+        "L": -1,
+        "M": 1,
+        "lat": min(36, field.sizes.get("lat", 1)),
+        "lon": min(72, field.sizes.get("lon", 1)),
+    }
+
+
+def _limit_worker_threads() -> None:
+    """Keep each NMME worker process to a few threads (many run per node)."""
+    import dask
+
+    for name in ("OMP_NUM_THREADS", "OPENBLAS_NUM_THREADS", "MKL_NUM_THREADS"):
+        os.environ[name] = str(NMME_WORKER_THREADS)
+    dask.config.set(scheduler="threads", num_workers=NMME_WORKER_THREADS)
+
+
+def _prepare_nmme_model(
+    model: str,
+    init_month: int,
+    settings: dict[str, object],
+    args: argparse.Namespace,
+    destination_grid: xr.Dataset,
+) -> tuple[xr.DataArray, xr.DataArray, xr.DataArray, xr.DataArray]:
+    """Load, regrid and drift-correct one NMME model (in memory).
+
+    Returns the regridded field, its target times, the anomalies (the model's
+    own lead-dependent drift removed) and that drift climatology. Models are
+    independent, so this runs the same in the parent or a worker process.
+    """
+    field = str(settings["field"])
+    years = list(range(args.start_year, args.end_year + 1))
+    model_args = copy.copy(args)
+    model_args.nmme_models = [model]
+    processed = None
+    try:
+        processed = nmme_field_dataset(init_month, settings, model_args)
+        processed = mask_all_zero_fields(processed, field, label=f"NMME {model} init {init_month:02d}")
+        if settings["frequency"] == "seasonal":
+            processed_for_field = cal.mon_to_seas_dask(processed)
+        else:
+            processed_for_field = processed
+        selected = select_field(processed_for_field, field)
+        processed_for_field, selected = drop_empty_leads(
+            processed_for_field,
+            selected,
+        )
+        data = convert_units(selected, field).rename(field)
+        source_dataset = data.to_dataset()
+        regridder = regrid.make_regridder(
+            source_dataset,
+            destination_grid,
+            method=args.regrid_method,
+            periodic=not args.no_periodic,
+        )
+        model_regridded = regridder(source_dataset)[field]
+        model_regridded.attrs.update(data.attrs)
+        model_regridded = common_year_subset(
+            model_regridded,
+            years,
+        ).astype("float32").compute()
+        # Same chunks as the sequential build, so the drift means reduce identically.
+        chunked = model_regridded.chunk(_nmme_field_chunks(model_regridded))
+        model_time = common_year_subset(
+            processed_for_field["time"],
+            years,
+        ).load()
+        model_anomaly, model_climatology = stats.remove_drift(
+            chunked,
+            model_time,
+            args.clim_start,
+            args.clim_end,
+        )
+        return model_regridded, model_time, model_anomaly.compute(), model_climatology.compute()
+    finally:
+        if processed is not None:
+            processed.close()
+
+
+def _load_nmme_models(
+    models: list[str],
+    init_month: int,
+    settings: dict[str, object],
+    args: argparse.Namespace,
+    destination_grid: xr.Dataset,
+):
+    """Yield ``(model, result, error)`` for each model, in the given order.
+
+    With ``args.nmme_workers`` other than 1, models load in parallel worker
+    processes (0 = one per model); results are still returned in model order,
+    so the combined product is the same as a sequential build.
+    """
+    # The CLI default (0) is one worker per model; callers that build their
+    # own args without the option keep the sequential path.
+    workers = nmme_worker_count(getattr(args, "nmme_workers", 1), len(models))
+    if workers <= 1:
+        for number, model in enumerate(models, start=1):
+            LOG.info("NMME init %02d: loading model %d/%d: %s", init_month, number, len(models), model)
+            try:
+                yield model, _prepare_nmme_model(model, init_month, settings, args, destination_grid), None
+            except Exception as error:
+                yield model, None, error
+        return
+
+    import multiprocessing
+    from concurrent.futures import ProcessPoolExecutor
+    from concurrent.futures.process import BrokenProcessPool
+
+    LOG.info("NMME init %02d: loading %d models in %d worker processes", init_month, len(models), workers)
+    outcomes: dict[str, tuple[object, Exception | None]] = {}
+    broken: list[str] = []
+    try:
+        with ProcessPoolExecutor(
+            max_workers=workers,
+            mp_context=multiprocessing.get_context("spawn"),
+            initializer=_limit_worker_threads,
+        ) as pool:
+            futures = {
+                model: pool.submit(_prepare_nmme_model, model, init_month, settings, args, destination_grid)
+                for model in models
+            }
+            for number, model in enumerate(models, start=1):
+                try:
+                    outcomes[model] = (futures[model].result(), None)
+                    LOG.info("NMME init %02d: loaded model %d/%d: %s", init_month, number, len(models), model)
+                except BrokenProcessPool:
+                    broken.append(model)
+                except Exception as error:
+                    outcomes[model] = (None, error)
+    except BrokenProcessPool:
+        broken.extend(model for model in models if model not in outcomes and model not in broken)
+    if broken:
+        # A worker died (e.g. out of memory, or an unguarded __main__ script);
+        # load those models in this process instead of dropping them.
+        LOG.warning(
+            "NMME init %02d: worker pool failed; loading %d model(s) sequentially: %s",
+            init_month, len(broken), ", ".join(broken),
+        )
+        for model in broken:
+            try:
+                outcomes[model] = (_prepare_nmme_model(model, init_month, settings, args, destination_grid), None)
+            except Exception as error:
+                outcomes[model] = (None, error)
+    for model in models:
+        result, error = outcomes[model]
+        yield model, result, error
 
 def model_field_dataset(
     source: str,
@@ -2006,78 +2342,10 @@ def model_field_dataset(
             for model in getattr(args, "nmme_models", [])
             if str(model).strip()
         ]
-        for model_number, model in enumerate(models, start=1):
-            LOG.info(
-                "NMME init %02d: loading model %d/%d: %s",
-                init_month,
-                model_number,
-                len(models),
-                model,
-            )
-            model_args = copy.copy(args)
-            model_args.nmme_models = [model]
-            processed = None
-            try:
-                processed = nmme_field_dataset(init_month, settings, model_args)
-                processed = mask_all_zero_fields(processed, field, label=f"NMME {model} init {init_month:02d}")
-                if settings["frequency"] == "seasonal":
-                    processed_for_field = cal.mon_to_seas_dask(processed)
-                else:
-                    processed_for_field = processed
-                selected = select_field(processed_for_field, field)
-                processed_for_field, selected = drop_empty_leads(
-                    processed_for_field,
-                    selected,
-                )
-                data = convert_units(selected, field).rename(field)
-                source_dataset = data.to_dataset()
-                regridder = regrid.make_regridder(
-                    source_dataset,
-                    destination_grid,
-                    method=args.regrid_method,
-                    periodic=not args.no_periodic,
-                )
-                model_regridded = regridder(source_dataset)[field]
-                model_regridded.attrs.update(data.attrs)
-                model_regridded = common_year_subset(
-                    model_regridded,
-                    years,
-                ).astype("float32")
-                LOG.info(
-                    "NMME init %02d: materializing %s on the target grid",
-                    init_month,
-                    model,
-                )
-                model_regridded = model_regridded.compute().chunk(
-                    {
-                        "Y": min(5, model_regridded.sizes.get("Y", 1)),
-                        "L": -1,
-                        "M": 1,
-                        "lat": min(36, model_regridded.sizes.get("lat", 1)),
-                        "lon": min(72, model_regridded.sizes.get("lon", 1)),
-                    }
-                )
-                model_time = common_year_subset(
-                    processed_for_field["time"],
-                    years,
-                ).load()
-                # Target dates depend only on start year and lead; merge them so
-                # years or leads that only some models have keep their dates.
-                valid_time = (
-                    model_time if valid_time is None else valid_time.combine_first(model_time)
-                )
-                model_anomaly, model_climatology = stats.remove_drift(
-                    model_regridded,
-                    model_time,
-                    args.clim_start,
-                    args.clim_end,
-                )
-                model_fields.append(model_regridded)
-                model_anomalies.append(model_anomaly)
-                model_climatologies.append(
-                    model_climatology.expand_dims(model=[model])
-                )
-            except Exception as error:
+        for model, result, error in _load_nmme_models(
+            models, init_month, settings, args, destination_grid
+        ):
+            if error is not None:
                 model_failures.append(f"{model}: {error}")
                 LOG.warning(
                     "NMME init %02d: skipping %s after processing failure: %s",
@@ -2085,9 +2353,19 @@ def model_field_dataset(
                     model,
                     error,
                 )
-            finally:
-                if processed is not None:
-                    processed.close()
+                continue
+            model_regridded, model_time, model_anomaly, model_climatology = result
+            model_regridded = model_regridded.chunk(_nmme_field_chunks(model_regridded))
+            # Target dates depend only on start year and lead; merge them so
+            # years or leads that only some models have keep their dates.
+            valid_time = (
+                model_time if valid_time is None else valid_time.combine_first(model_time)
+            )
+            model_fields.append(model_regridded)
+            model_anomalies.append(model_anomaly)
+            model_climatologies.append(
+                model_climatology.expand_dims(model=[model])
+            )
 
         if not model_fields or valid_time is None:
             raise ValueError(

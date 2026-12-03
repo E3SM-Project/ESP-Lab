@@ -172,6 +172,10 @@ def configuration_signature(
             ],
         }
         signature["regression_confidence"] = getattr(args, "regression_confidence", 0.95)
+        if wants_amv_box(source, settings):
+            signature["amv_box_definition"] = asdict(modes_analysis.AmvBoxDefinition())
+        if source == "nmme" and str(settings["mode"]) == "NAO":
+            signature["station_nao_scaling"] = modes_analysis.STATION_NAO_MULTIMODEL_SCALING
         signature["eof_bootstrap"] = {
             "iterations": args.eof_bootstrap_iterations,
             "seed": args.eof_bootstrap_seed,
@@ -303,6 +307,39 @@ def add_skill_lead_subset(dataset: xr.Dataset, mode: str) -> xr.Dataset:
     return result
 
 
+# AMV box index sources (every system, so NMME is compared on both indices).
+AMV_BOX_SOURCES = ("obs", "e3sm", "smyle", "nmme")
+_AMV_OCEAN_MASKS: dict[tuple[str, float], xr.DataArray] = {}
+
+
+def wants_amv_box(source: str, settings: dict[str, object]) -> bool:
+    return str(settings["mode"]) == "AMO" and source in AMV_BOX_SOURCES
+
+
+def amv_ocean_mask(settings: dict[str, object], args: argparse.Namespace) -> xr.DataArray:
+    """Ocean mask for the AMV box index, from the observed reference field.
+
+    Same rule as the SST EOF mask (frequently finite in the reference and not
+    Natural Earth land), applied to the full grid so the 60S-60N mean is masked
+    too. Observations and models share it.
+    """
+    field_path, _ = modes_analysis.product_paths(
+        Path(args.outdir), str(settings["mode"]), "obs", None,
+        modes_analysis.grid_token(args.target_dlat, args.target_dlon),
+        settings, args.legacy_nao_layout,
+    )
+    key = (str(field_path), field_path.stat().st_mtime)
+    if key not in _AMV_OCEAN_MASKS:
+        with xr.open_dataset(field_path) as obs_field:
+            anomalies = obs_field[f"{settings['field']}_anom"].load()
+        _AMV_OCEAN_MASKS[key] = modes_analysis.generate_reference_ocean_mask(
+            anomalies,
+            min_valid_fraction=float(getattr(args, "sst_ocean_mask_min_valid_fraction", 0.5)),
+            natural_earth_resolution=str(getattr(args, "sst_ocean_mask_resolution", "110m")),
+        ).load()
+    return _AMV_OCEAN_MASKS[key]
+
+
 def index_dataset(
     field_ds: xr.Dataset,
     source: str,
@@ -328,6 +365,10 @@ def index_dataset(
             mode_ds["nao_station"] = modes_analysis.station_nao_obs(
                 reference_anomalies, station_definition
             ).load()
+        if wants_amv_box(source, settings):
+            mode_ds["amo_box"] = modes_analysis.amv_box_index(
+                reference_anomalies, amv_ocean_mask(settings, args)
+            ).load()
         return add_mode_aliases(mode_ds, mode), references
 
     if references is None:
@@ -343,6 +384,9 @@ def index_dataset(
         mode_ds["nao_station"] = modes_analysis.station_nao_model(
             anomalies, station_definition
         ).load()
+    if wants_amv_box(source, settings):
+        box = modes_analysis.amv_box_index(anomalies, amv_ocean_mask(settings, args)).load()
+        mode_ds["amo_box"] = box.transpose(*mode_ds["mode_index"].dims)
     mode_ds["valid_time"] = field_ds["valid_time"]
     mode_ds = add_skill_lead_subset(mode_ds, mode)
     return add_mode_aliases(mode_ds, mode), references
@@ -416,6 +460,10 @@ def write_product(
     if mode == "NAO":
         dataset.attrs["station_nao_definition"] = json.dumps(
             asdict(station_definition), sort_keys=True
+        )
+    if product_kind == "index" and "amo_box" in dataset:
+        dataset.attrs["amv_box_definition"] = json.dumps(
+            asdict(modes_analysis.AmvBoxDefinition()), sort_keys=True
         )
     if product_kind == "field":
         dataset.attrs["field_configuration"] = configuration_signature(
@@ -581,7 +629,10 @@ def write_manifest(
         "created": datetime.now(timezone.utc).isoformat(),
         "processing_script": "scripts/run_process_modes_of_variability.py",
         "sources": args.sources,
-        "modes": mode_configs,
+        "modes": {
+            modes_analysis.manifest_mode_key(mode, settings): settings
+            for mode, settings in mode_configs.items()
+        },
         "init_months": args.init_months,
         "years": [args.start_year, args.end_year],
         "hindcast_initialization_years": [args.start_year, args.end_year],
@@ -760,7 +811,10 @@ def configured_mode_settings(
 ) -> dict[str, dict[str, object]]:
     """Return mode settings with the run's observation contracts applied."""
     settings_by_mode = {
-        mode: modes_analysis.mode_settings(mode) for mode in args.modes
+        mode: modes_analysis.mode_settings(
+            mode, psl_frequency=getattr(args, "psl_frequency", "seasonal")
+        )
+        for mode in args.modes
     }
     for settings in settings_by_mode.values():
         if settings["field"] == "PSL":
@@ -826,12 +880,13 @@ def expected_products(args: argparse.Namespace) -> dict[str, dict[str, str]]:
                 modes_analysis.grid_token(args.target_dlat, args.target_dlon),
                 settings, args.legacy_nao_layout,
             )
+            mode_key = modes_analysis.manifest_mode_key(mode, settings)
             key = (
                 "era5" if args.legacy_nao_layout and source == "obs"
                 else source_init_prefix(output_source, init_month)
                 if args.legacy_nao_layout
-                else f"{mode}:reference" if source == "obs"
-                else f"{mode}:{source_init_prefix(output_source, init_month)}"
+                else f"{mode_key}:reference" if source == "obs"
+                else f"{mode_key}:{source_init_prefix(output_source, init_month)}"
             )
             products[key] = {
                 "field": str(field_path),
@@ -892,7 +947,8 @@ def run(args: argparse.Namespace) -> Path | None:
                     force_field=args.force and str(field_path) not in materialized_fields,
                 )
                 materialized_fields.add(str(field_path))
-                key = "era5" if args.legacy_nao_layout else f"{mode}:reference"
+                mode_key = modes_analysis.manifest_mode_key(mode, settings)
+                key = "era5" if args.legacy_nao_layout else f"{mode_key}:reference"
                 products[key] = product
 
             for source in modes_analysis.MODEL_SOURCES:
@@ -916,7 +972,8 @@ def run(args: argparse.Namespace) -> Path | None:
                     key = (
                         source_init_prefix(output_source, init_month)
                         if args.legacy_nao_layout
-                        else f"{mode}:{source_init_prefix(output_source, init_month)}"
+                        else f"{modes_analysis.manifest_mode_key(mode, settings)}:"
+                        f"{source_init_prefix(output_source, init_month)}"
                     )
                     products[key] = product
 

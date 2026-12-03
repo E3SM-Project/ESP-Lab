@@ -18,6 +18,10 @@ Notes
 - Regional SST anomalies are computed by removing a monthly climatology
   (ensemble-mean). For COLA-RSMAS-CCSM4 and NCEP-CFSv2, a split
   climatology is applied: 1982–1998 and 1999–2016.
+- COLA-RSMAS-CCSM3 is read normally here but left out of every NMME
+  comparison: its archived hindcasts have whole start dates offset by 1–2 K
+  (see ``NMME_EXCLUDED_MODELS`` in
+  ``workflows/modes_of_variability/cross_source.py``).
 """
 
 import os
@@ -35,8 +39,9 @@ _SPLIT_CLIMO_MODELS = {"COLA-RSMAS-CCSM4", "NCEP-CFSv2"}
 _SPLIT_PERIOD_1 = ("1982-01-01", "1998-12-01")
 _SPLIT_PERIOD_2 = ("1999-01-01", "2016-12-01")
 _DEFAULT_INIT_MONTHS = [2, 5, 8, 11]
-NMME_SST_MASK_VERSION = 3
-NMME_LAND_MASK_VERSION = 1
+# SST mask 4 / land mask 2: Western Hemisphere land kept (regionmask wrap_lon fix).
+NMME_SST_MASK_VERSION = 4
+NMME_LAND_MASK_VERSION = 2
 
 _KELVIN_UNITS = {"k", "kelvin", "kelvin_scale", "degree_k", "degrees_k"}
 _CELSIUS_UNITS = {
@@ -63,7 +68,8 @@ def _natural_earth_ocean_mask_values(
     )
     land = regionmask.defined_regions.natural_earth_v5_0_0.land_110
     return np.asarray(
-        land.mask(lon_2d, lat=lat_2d, wrap_lon=360).isnull(),
+        # No wrap_lon: an explicit value drops Western Hemisphere land.
+        land.mask(lon_2d, lat=lat_2d).isnull(),
         dtype=bool,
     )
 

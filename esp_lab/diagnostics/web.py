@@ -42,6 +42,28 @@ LEAD_RMSE_BUTTON_ORDER = (
     "Total RMSE (CONUS)",
     "RMSE Difference",
 )
+# Lead-time probabilistic skill (1d): ``fig_{realm}_prob_{field}_{product}``.
+LEAD_PROB_STEM = re.compile(r"^fig_(?:atm|ocn|lnd|ice)_prob_")
+LEAD_PROB_METRICS = {
+    "rpss": "RPSS", "crpss": "CRPSS", "rocss_above": "ROCSS Upper",
+    "rocss_below": "ROCSS Lower", "spread_ratio": "Spread/RMSE",
+}
+_PROB_METRIC = "(" + "|".join(LEAD_PROB_METRICS) + ")"
+LEAD_PROB_BUTTON_RULES = (
+    (rf"_{_PROB_METRIC}_case_difference$", "{} Case Difference"),
+    (rf"_{_PROB_METRIC}_conus$", "{} (CONUS)"),
+    (r"_rank_histogram$", "Rank Histogram"),
+    (r"_reliability$", "Reliability"),
+    (r"_paired_difference(?:_[a-z_]+)?$", "Paired Difference"),
+    (rf"_{_PROB_METRIC}$", "{} Map"),
+)
+LEAD_PROB_BUTTON_ORDER = (
+    *(f"{label} Map" for label in LEAD_PROB_METRICS.values()),
+    *(f"{label} (CONUS)" for label in LEAD_PROB_METRICS.values()),
+    *(f"{label} Case Difference" for label in LEAD_PROB_METRICS.values()),
+    "Rank Histogram", "Reliability", "Paired Difference",
+)
+REGIONAL_STEM = re.compile(r"regional_(?:acc_(?:nrmse_)?|(prob)_)(atm|land|lnd|ocn|ice)_([^_]+)_(.+)$")
 # Teleconnection driver names that are not simply upper-cased; the Niño
 # indices match the SST Index section.
 TELECON_MODE_NAMES = {"nino12": "Niño1+2", "nino3": "Niño3", "nino34": "Niño3.4", "nino4": "Niño4"}
@@ -225,6 +247,11 @@ def _infer_workflow_group(filename: str, metric: str, mode: str) -> str:
     path_str = str(path_obj).lower()
     metric_lower = metric.lower()
 
+    # Before the ELI rule: "reliability" contains "eli".
+    if LEAD_PROB_STEM.match(stem) or metric_lower.startswith("leadtime_prob"):
+        return "LEAD_PROB"
+    if "regional_prob_" in stem:
+        return "REGIONAL_SKILL"
     if (
         stem.startswith(("fig_shock_", "fig_6a_", "fig_6b_"))
         or "initial_shock" in path_str
@@ -285,6 +312,9 @@ def _infer_workflow_group(filename: str, metric: str, mode: str) -> str:
 
 
 
+NMME_COMPARISON_STEM = re.compile(r"_nmme\d{4}_\d{4}")
+
+
 def _lead_rmse_button(stem: str) -> tuple[str, int] | None:
     """Return the Lead-time RMSE button label and display rank for a figure stem."""
     stem_lower = stem.lower()
@@ -301,6 +331,17 @@ def _lead_rmse_button(stem: str) -> tuple[str, int] | None:
     return None
 
 
+def _lead_prob_button(stem: str) -> tuple[str, int] | None:
+    """Return the Lead-time probabilistic-skill button label and display rank for a figure stem."""
+    stem_lower = stem.lower()
+    for pattern, template in LEAD_PROB_BUTTON_RULES:
+        match = re.search(pattern, stem_lower)
+        if match:
+            label = template.format(*(LEAD_PROB_METRICS[g] for g in match.groups()))
+            return label, LEAD_PROB_BUTTON_ORDER.index(label)
+    return None
+
+
 def _infer_shortname_and_type(
     rel_file: str, group: str, metric: str = "", mode: str = ""
 ) -> tuple[str, str]:
@@ -311,17 +352,29 @@ def _infer_shortname_and_type(
 
     shortname = mode or "General"
     btn_type = "Diagnostic"
+    # "<stem>_nmme1982_2010" re-scores a skill figure over the NMME start
+    # years; it needs its own button or it replaces the main skill figure.
+    nmme_comparison = bool(NMME_COMPARISON_STEM.search(stem_lower))
 
     if group == "REGIONAL_SKILL":
-        match = re.search(r"regional_acc_(?:nrmse_)?(atm|land|lnd|ocn)_([^_]+)_(.+)$", stem_lower)
+        match = REGIONAL_STEM.search(stem_lower)
         if match:
-            realm, field, region = match.groups()
-            realm_label = {"atm": "Atmosphere", "land": "Land", "lnd": "Land", "ocn": "Ocean"}[realm]
-            shortname = f"{realm_label} · {field.upper()}"
+            prob, realm, field, region = match.groups()
+            realm_label = {"atm": "Atmosphere", "land": "Land", "lnd": "Land", "ocn": "Ocean", "ice": "Sea Ice"}[realm]
+            shortname = f"{realm_label} · {field.upper()}" + (" · Probabilistic" if prob else "")
             btn_type = {
                 "global": "Global", "land": "Land", "ocean": "Ocean",
                 "tropics": "Tropics", "nhex": "NH Extratropics", "shex": "SH Extratropics",
                 "conus": "CONUS", "na_box": "North America", "eurasia_box": "Eurasia",
+                "arctic": "Arctic", "antarctic": "Antarctic",
+                "global_ocean": "Global Ocean", "tropical_pacific": "Tropical Pacific",
+                "tropical_atlantic": "Tropical Atlantic", "tropical_indian": "Tropical Indian",
+                "north_pacific": "North Pacific", "north_atlantic": "North Atlantic",
+                "subpolar_north_atlantic": "Subpolar N. Atlantic", "southern_ocean": "Southern Ocean",
+                "global_land": "Global Land", "tropical_land": "Tropical Land",
+                "nh_extratropical_land": "NH Extratropical Land", "north_america_land": "North America",
+                "conus_land": "CONUS", "south_america": "South America", "europe": "Europe",
+                "asia": "Asia", "eurasia_land": "Eurasia", "africa": "Africa", "australia": "Australia",
             }.get(region, region.replace("_", " ").title())
         else:
             btn_type = "Regional ACC / nRMSE"
@@ -356,6 +409,14 @@ def _infer_shortname_and_type(
         button = _lead_rmse_button(stem)
         btn_type = button[0] if button else _humanize_figure_name(stem)
 
+    elif group == "LEAD_PROB":
+        for v in LEAD_FIELDS:
+            if f"_{v.lower()}_" in f"_{stem_lower}_":
+                shortname = v
+                break
+        button = _lead_prob_button(stem)
+        btn_type = button[0] if button else _humanize_figure_name(stem)
+
     elif group == "SST_INDEX":
         indices = [
             ("nino3_4", "Niño3.4"),
@@ -378,7 +439,9 @@ def _infer_shortname_and_type(
             if key in stem_lower:
                 shortname = name
                 break
-        if "acc_skill" in stem_lower or "skill" in stem_lower:
+        if nmme_comparison:
+            btn_type = "ACC Skill vs NMME"
+        elif "acc_skill" in stem_lower or "skill" in stem_lower:
             btn_type = "ACC Skill"
         elif "time_series" in stem_lower:
             btn_type = "Time Series"
@@ -400,6 +463,8 @@ def _infer_shortname_and_type(
             btn_type = "Telecon Nov"
         elif "pc_time_series" in stem_lower:
             btn_type = "PC Time Series"
+        elif nmme_comparison:
+            btn_type = "Skill vs NMME"
         elif "skill" in stem_lower:
             btn_type = "Skill vs Lead"
         else:
@@ -407,7 +472,9 @@ def _infer_shortname_and_type(
 
     elif group == "ELI":
         shortname = "ELI Diagnostics"
-        if "acc_nrmse_skill" in stem_lower:
+        if nmme_comparison:
+            btn_type = "ACC / nRMSE vs NMME"
+        elif "acc_nrmse_skill" in stem_lower:
             btn_type = "ACC / nRMSE Skill"
         elif "time_series" in stem_lower:
             btn_type = "Time Series"
@@ -425,9 +492,13 @@ def _infer_shortname_and_type(
     elif group == "INITIAL_SHOCK":
         # "fig_shock_ts_<field>_..." is a time-series figure; its "ts" is not the TS field.
         field_stem = re.sub(r"^fig_shock_ts_", "fig_shock_", stem_lower)
-        for v in ["PRECT", "TREFHT", "PSL", "TS"]:
+        for v in ["PRECT", "TREFHT", "PSL", "TS", "SST", "SSS", "OHC700", "SIC"]:
             if f"_{v.lower()}_" in f"_{field_stem}_" or f"_{v.lower()}." in f"_{field_stem}." or f"-{v.lower()}_" in f"-{field_stem}_":
                 shortname = v
+                break
+        for domain, label in (("_antarctic_", "Antarctic"), ("_arctic_", "Arctic")):
+            if domain in f"_{field_stem}_":
+                shortname = f"{shortname} · {label}"
                 break
         if stem_lower.startswith(("fig_shock_error_", "fig_6b_")) or "initial_shock_rmse_mae" in file_lower or "normalized_rmse" in stem_lower:
             if "lead-year-1" in stem_lower:
@@ -520,7 +591,11 @@ def annotate_figure_entry(entry: dict) -> dict:
     )
     entry["shortname"] = shortname
     entry["btn_type"] = btn_type
-    button = _lead_rmse_button(Path(name).stem) if entry["group"] == "LEAD_RMSE" else None
+    button = None
+    if entry["group"] == "LEAD_RMSE":
+        button = _lead_rmse_button(Path(name).stem)
+    elif entry["group"] == "LEAD_PROB":
+        button = _lead_prob_button(Path(name).stem)
     if button:
         entry["btn_rank"] = button[1]
     else:
@@ -2453,6 +2528,7 @@ def _build_html_template(manifest: dict) -> str:
             "ALL": "All Figures",
             "LEAD_ACC": "Lead-time ACC",
             "LEAD_RMSE": "Lead-time RMSE",
+            "LEAD_PROB": "Lead-time Probabilistic Skill",
             "REGIONAL_SKILL": "Regional ACC / nRMSE",
             "SST_INDEX": "SST Indices",
             "MOV": "Modes of Variability",
@@ -2468,6 +2544,7 @@ def _build_html_template(manifest: dict) -> str:
             "REGIONAL_SKILL": "Global and regional ACC and normalized RMSE curves versus lead time, with seasonal and monthly comparisons.",
             "LEAD_ACC": "Precipitation, pressure, temperature, and land hydrology ACC skill maps and comparisons vs lead month.",
             "LEAD_RMSE": "Root Mean Square Error (RMSE) skill maps, CONUS/Global regional summaries, and model comparisons.",
+            "LEAD_PROB": "Ensemble probabilistic skill: tercile RPSS, CRPSS, ROCSS and spread/RMSE maps, rank histograms, reliability diagrams and paired bootstrap differences.",
             "SST_INDEX": "Skill curves and ensemble-mean historical time series for tropical Pacific, Atlantic, and Indian ocean climate indices.",
             "MOV": "Principal modes of climate variability (ENSO, NAO, PDO, PNA, SAM, etc.) with EOF spatial patterns, teleconnections, and PC series.",
             "ELI": "Ensemble ENSO Longitude Index (ELI) skill scores, tracking metrics, lead-time climatologies, and NMME benchmarks.",
@@ -2580,6 +2657,11 @@ def _build_html_template(manifest: dict) -> str:
                 if (metric.includes("diff")) return "DIFFERENCE";
                 return "SKILL_MAP";
             }
+            if (fig.group === "LEAD_PROB") {
+                if (file.includes("rank_histogram") || file.includes("reliability")) return "OTHER";
+                if (file.includes("difference")) return "DIFFERENCE";
+                return "SKILL_MAP";
+            }
             if (fig.group === "SST_INDEX") {
                 return metric.includes("time_series") || file.includes("timeseries")
                     ? "TIME_SERIES" : "SKILL";
@@ -2649,17 +2731,27 @@ def _build_html_template(manifest: dict) -> str:
             let shortname = fig.mode || "General";
             let btnType = "Diagnostic";
             let btnRank;
+            // "<stem>_nmme1982_2010" is the NMME-years companion of a skill figure.
+            const nmmeComparison = /_nmme\d{4}_\d{4}/.test(stemLower);
 
             if (group === "REGIONAL_SKILL") {
-                const match = stemLower.match(/regional_acc_(?:nrmse_)?(atm|land|lnd|ocn)_([^_]+)_(.+)$/);
+                const match = stemLower.match(/regional_(?:acc_(?:nrmse_)?|(prob)_)(atm|land|lnd|ocn|ice)_([^_]+)_(.+)$/);
                 btnType = "Regional ACC / nRMSE";
                 if (match) {
-                    const realms = {atm: "Atmosphere", land: "Land", lnd: "Land", ocn: "Ocean"};
+                    const realms = {atm: "Atmosphere", land: "Land", lnd: "Land", ocn: "Ocean", ice: "Sea Ice"};
                     const regions = {global: "Global", land: "Land", ocean: "Ocean", tropics: "Tropics",
                         nhex: "NH Extratropics", shex: "SH Extratropics", conus: "CONUS",
-                        na_box: "North America", eurasia_box: "Eurasia"};
-                    shortname = `${realms[match[1]]} · ${match[2].toUpperCase()}`;
-                    btnType = regions[match[3]] || match[3].split("_").map(
+                        na_box: "North America", eurasia_box: "Eurasia", arctic: "Arctic", antarctic: "Antarctic",
+                        global_ocean: "Global Ocean", tropical_pacific: "Tropical Pacific",
+                        tropical_atlantic: "Tropical Atlantic", tropical_indian: "Tropical Indian",
+                        north_pacific: "North Pacific", north_atlantic: "North Atlantic",
+                        subpolar_north_atlantic: "Subpolar N. Atlantic", southern_ocean: "Southern Ocean",
+                        global_land: "Global Land", tropical_land: "Tropical Land",
+                        nh_extratropical_land: "NH Extratropical Land", north_america_land: "North America",
+                        conus_land: "CONUS", south_america: "South America", europe: "Europe", asia: "Asia",
+                        eurasia_land: "Eurasia", africa: "Africa", australia: "Australia"};
+                    shortname = `${realms[match[2]]} · ${match[3].toUpperCase()}` + (match[1] ? " · Probabilistic" : "");
+                    btnType = regions[match[4]] || match[4].split("_").map(
                         word => word.charAt(0).toUpperCase() + word.slice(1)).join(" ");
                 }
             } else if (group === "LEAD_ACC") {
@@ -2692,7 +2784,8 @@ def _build_html_template(manifest: dict) -> str:
                 for (const [k, n] of indices) {
                     if (stemLower.includes(k)) { shortname = n; break; }
                 }
-                if (stemLower.includes("acc_skill") || stemLower.includes("skill")) btnType = "ACC Skill";
+                if (nmmeComparison) btnType = "ACC Skill vs NMME";
+                else if (stemLower.includes("acc_skill") || stemLower.includes("skill")) btnType = "ACC Skill";
                 else if (stemLower.includes("time_series")) btnType = "Time Series";
                 else btnType = "Index Skill";
             } else if (group === "MOV") {
@@ -2705,11 +2798,13 @@ def _build_html_template(manifest: dict) -> str:
                 else if (stemLower.includes("teleconnection_patterns_init05")) btnType = "Telecon May";
                 else if (stemLower.includes("teleconnection_patterns_init11")) btnType = "Telecon Nov";
                 else if (stemLower.includes("pc_time_series")) btnType = "PC Time Series";
+                else if (nmmeComparison) btnType = "Skill vs NMME";
                 else if (stemLower.includes("skill")) btnType = "Skill vs Lead";
                 else btnType = "Pattern";
             } else if (group === "ELI") {
                 shortname = "ELI Diagnostics";
-                if (stemLower.includes("acc_nrmse_skill")) btnType = "ACC / nRMSE Skill";
+                if (nmmeComparison) btnType = "ACC / nRMSE vs NMME";
+                else if (stemLower.includes("acc_nrmse_skill")) btnType = "ACC / nRMSE Skill";
                 else if (stemLower.includes("time_series")) btnType = "Time Series";
                 else if (stemLower.includes("drift_climatology")) btnType = "Leadtime Climatology";
                 else if (stemLower.includes("lead_time_benchmark")) btnType = "NMME Benchmark";
@@ -2718,12 +2813,14 @@ def _build_html_template(manifest: dict) -> str:
                 else btnType = "ELI Skill";
             } else if (group === "INITIAL_SHOCK") {
                 const fieldStem = stemLower.replace(/^fig_shock_ts_/, "fig_shock_");
-                for (const v of ["PRECT", "TREFHT", "PSL", "TS"]) {
+                for (const v of ["PRECT", "TREFHT", "PSL", "TS", "SST", "SSS", "OHC700", "SIC"]) {
                     if (fieldStem.includes(`_${v.toLowerCase()}_`) || fieldStem.includes(`_${v.toLowerCase()}.`) || fieldStem.includes(`-${v.toLowerCase()}_`)) {
                         shortname = v;
                         break;
                     }
                 }
+                if (`_${fieldStem}_`.includes("_antarctic_")) shortname = `${shortname} · Antarctic`;
+                else if (`_${fieldStem}_`.includes("_arctic_")) shortname = `${shortname} · Arctic`;
                 if (stemLower.startsWith("fig_shock_error_") || stemLower.startsWith("fig_6b_") || fileLower.includes("initial_shock_rmse_mae") || stemLower.includes("normalized_rmse")) {
                     if (stemLower.includes("lead-year-1")) btnType = "Lead Y1 Heatmap";
                     else if (stemLower.includes("lead-year-2")) btnType = "Lead Y2 Heatmap";
@@ -2866,7 +2963,7 @@ def _build_html_template(manifest: dict) -> str:
             });
 
             const workflowOrder = [
-                "LEAD_ACC", "LEAD_RMSE", "REGIONAL_SKILL", "SST_INDEX", "MOV", "ELI", "INITIAL_SHOCK", "TELECONNECTIONS", "TC", "OTHER"
+                "LEAD_ACC", "LEAD_RMSE", "LEAD_PROB", "REGIONAL_SKILL", "SST_INDEX", "MOV", "ELI", "INITIAL_SHOCK", "TELECONNECTIONS", "TC", "OTHER"
             ];
             const groups = Object.keys(counts)
                 .filter(g => g !== "ALL")
@@ -3026,7 +3123,7 @@ def _build_html_template(manifest: dict) -> str:
             }
 
             const workflowOrder = [
-                "LEAD_ACC", "LEAD_RMSE", "REGIONAL_SKILL", "SST_INDEX", "MOV", "ELI", "INITIAL_SHOCK", "TELECONNECTIONS", "TC", "OTHER"
+                "LEAD_ACC", "LEAD_RMSE", "LEAD_PROB", "REGIONAL_SKILL", "SST_INDEX", "MOV", "ELI", "INITIAL_SHOCK", "TELECONNECTIONS", "TC", "OTHER"
             ];
             const byGroup = {};
             list.forEach(fig => {
@@ -3169,9 +3266,15 @@ def _build_html_template(manifest: dict) -> str:
 
                     const colEntity = document.createElement("div");
                     colEntity.className = "row-entity-col";
+                    // Regions are component-specific (land, ocean, atmosphere,
+                    // sea ice), so a regional row lists only its own regions;
+                    // other sections keep placeholders to flag missing figures.
+                    const ownButtonsOnly = grp === "REGIONAL_SKILL";
                     const availCount = entityFigs.length;
                     const totalCount = allBtnTypes.length;
-                    const diagLabel = availCount === totalCount
+                    const diagLabel = ownButtonsOnly
+                        ? `${availCount} ${availCount === 1 ? 'region' : 'regions'}`
+                        : availCount === totalCount
                         ? `${availCount} ${availCount === 1 ? 'diagnostic' : 'diagnostics'}`
                         : `${availCount} / ${totalCount} diagnostics`;
                     colEntity.innerHTML = `
@@ -3188,6 +3291,7 @@ def _build_html_template(manifest: dict) -> str:
                     // active if the figure exists, disabled/unavailable otherwise.
                     allBtnTypes.forEach(bt => {
                         const fig = figByBtnType[bt];
+                        if (!fig && ownButtonsOnly) return;
                         const btn = document.createElement("button");
                         const indClass = getIndicatorClass(bt);
 
