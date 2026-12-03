@@ -36,13 +36,8 @@ def exclusive_lock(
     """Hold an exclusive lock on ``lock_path`` for the duration of the block."""
     lock_path = Path(lock_path)
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    with lock_path.open("w") as handle:
-        if _flock_or_none(handle):
-            try:
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-            return
+    # All node types must contend for the same directory lock.
+    lock_path.touch(exist_ok=True)
 
     lock_dir = lock_path.with_name(lock_path.name + ".d")
     deadline = time.monotonic() + timeout
